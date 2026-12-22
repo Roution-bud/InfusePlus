@@ -18,7 +18,6 @@ static const char *kVideoVCClassName = "_TtC6infuse21FCVideoViewController";
 @end
 
 @interface FCVideoControlPanelView : UIView
-- (UIView *)topPanel;
 @end
 
 @interface OBSlider : UISlider
@@ -65,6 +64,8 @@ static BOOL IRIsLandscape(UIView *view) {
 static void IRUpdateButtonImage(UIButton *button) {
     // 현재 가로면 "세로로" 아이콘, 세로면 "가로로" 아이콘
     NSString *name = IRIsLandscape(button) ? @"iphone" : @"iphone.landscape";
+    if ([button.accessibilityIdentifier isEqualToString:name]) return; // 바뀔 때만 갱신 (레이아웃 루프 방지)
+    button.accessibilityIdentifier = name;
     UIImageSymbolConfiguration *cfg =
         [UIImageSymbolConfiguration configurationWithPointSize:18 weight:UIImageSymbolWeightSemibold];
     [button setImage:[UIImage systemImageNamed:name withConfiguration:cfg] forState:UIControlStateNormal];
@@ -125,31 +126,41 @@ static void IRRotate(UIButton *button) {
 
 #pragma mark - Player overlay: 버튼 추가
 
+static id IRGetIvar(id obj, const char *name) {
+    Ivar iv = class_getInstanceVariable(object_getClass(obj), name);
+    return iv ? object_getIvar(obj, iv) : nil;
+}
+
+// 오버레이 상단 버튼 줄(화면비율/PiP 버튼 묶음)에 끼워 넣는다.
+// 오버레이가 사라지고 나타날 때 같이 숨겨지고, 모양도 기존 버튼과 맞춰진다.
 static void IRInstallButton(UIView *panelView) {
-    UIView *topPanel = nil;
-    if ([panelView respondsToSelector:@selector(topPanel)]) topPanel = [(id)panelView topPanel];
-    if (![topPanel isKindOfClass:UIView.class]) return;
+    UIStackView *stack = IRGetIvar(panelView, "_scaleAndPipStackView");
+    if (![stack isKindOfClass:UIStackView.class]) stack = IRGetIvar(panelView, "_settingsAndCastButtonsStackView");
+    if (![stack isKindOfClass:UIStackView.class]) return;
+    if ([stack viewWithTag:kRotateButtonTag]) return;
 
-    UIButton *button = (UIButton *)[topPanel viewWithTag:kRotateButtonTag];
-    if (!button) {
-        button = [UIButton buttonWithType:UIButtonTypeSystem];
-        button.tag = kRotateButtonTag;
-        button.tintColor = UIColor.whiteColor;
-        button.accessibilityLabel = @"가로/세로 전환";
-        button.translatesAutoresizingMaskIntoConstraints = NO;
-        [button addTarget:IRRotateTarget.shared action:@selector(tapped:)
-         forControlEvents:UIControlEventTouchUpInside];
-        [topPanel addSubview:button];
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    button.tag = kRotateButtonTag;
+    button.accessibilityLabel = @"가로/세로 전환";
+    button.translatesAutoresizingMaskIntoConstraints = NO;
+    [button addTarget:IRRotateTarget.shared action:@selector(tapped:)
+     forControlEvents:UIControlEventTouchUpInside];
 
-        // 상단 패널 가운데에 배치 (위치를 바꾸려면 이 제약조건만 수정)
+    // 기존 버튼 하나를 기준으로 색·크기를 맞춘다
+    UIView *ref = stack.arrangedSubviews.firstObject;
+    button.tintColor = ref.tintColor ?: UIColor.whiteColor;
+    [stack addArrangedSubview:button];
+    if (ref) {
         [NSLayoutConstraint activateConstraints:@[
-            [button.centerXAnchor constraintEqualToAnchor:topPanel.centerXAnchor],
-            [button.centerYAnchor constraintEqualToAnchor:topPanel.centerYAnchor],
+            [button.widthAnchor constraintEqualToAnchor:ref.widthAnchor],
+            [button.heightAnchor constraintEqualToAnchor:ref.heightAnchor],
+        ]];
+    } else {
+        [NSLayoutConstraint activateConstraints:@[
             [button.widthAnchor constraintEqualToConstant:44],
             [button.heightAnchor constraintEqualToConstant:44],
         ]];
     }
-    [topPanel bringSubviewToFront:button];
     IRUpdateButtonImage(button);
 }
 
@@ -157,6 +168,8 @@ static void IRInstallButton(UIView *panelView) {
 - (void)layoutSubviews {
     %orig;
     IRInstallButton(self);
+    UIButton *button = (UIButton *)[self viewWithTag:kRotateButtonTag];
+    if ([button isKindOfClass:UIButton.class]) IRUpdateButtonImage(button); // 기기 회전 시 아이콘 갱신
 }
 %end
 
