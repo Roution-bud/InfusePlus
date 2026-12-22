@@ -68,7 +68,9 @@ static void IRUpdateButtonImage(UIButton *button) {
     button.accessibilityIdentifier = name;
     UIImageSymbolConfiguration *cfg =
         [UIImageSymbolConfiguration configurationWithPointSize:18 weight:UIImageSymbolWeightSemibold];
-    [button setImage:[UIImage systemImageNamed:name withConfiguration:cfg] forState:UIControlStateNormal];
+    UIImage *img = [[UIImage systemImageNamed:name withConfiguration:cfg]
+                    imageWithTintColor:UIColor.whiteColor renderingMode:UIImageRenderingModeAlwaysOriginal];
+    [button setImage:img forState:UIControlStateNormal];
 }
 
 static void IRSetNeedsOrientationUpdate(UIViewController *vc) {
@@ -148,7 +150,9 @@ static void IRInstallButton(UIView *panelView) {
 
     // 기존 버튼 하나를 기준으로 색·크기를 맞춘다
     UIView *ref = stack.arrangedSubviews.firstObject;
-    button.tintColor = ref.tintColor ?: UIColor.whiteColor;
+    // 기존 버튼들은 흰색 이미지를 그대로 쓰므로, 앱 강조색(오렌지)을 물려받지 않게 흰색으로 고정
+    button.tintColor = UIColor.whiteColor;
+    if ([ref isKindOfClass:UIButton.class]) button.alpha = ref.alpha;
     [stack addArrangedSubview:button];
     if (ref) {
         [NSLayoutConstraint activateConstraints:@[
@@ -175,6 +179,43 @@ static void IRInstallButton(UIView *panelView) {
 
 #pragma mark - 방향 강제
 
+static UIViewController *IRAnyWindowRoot(void) {
+    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+        if (![s isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *w in ((UIWindowScene *)s).windows) {
+            if (w.isKeyWindow && w.rootViewController) return w.rootViewController;
+        }
+    }
+    return nil;
+}
+
+// 플레이어가 닫히는 중인지 (위에 다른 화면이 덮이는 경우는 아님)
+static BOOL IRIsLeaving(UIViewController *vc) {
+    for (UIViewController *c = vc; c; c = c.parentViewController) {
+        if (c.isBeingDismissed || c.isMovingFromParentViewController) return YES;
+    }
+    return NO;
+}
+
+// 가로 상태로 플레이어를 닫으면 바로 세로로 돌려놓는다.
+// (안 하면 iOS 가 방향을 다시 계산할 때까지 몇 초간 가로로 남는다)
+static void IRReturnToPortrait(UIViewController *vc) {
+    UIWindowScene *scene = vc.view.window.windowScene ?: IRSceneForView(vc.view);
+    if (!scene || !UIInterfaceOrientationIsLandscape(scene.interfaceOrientation)) return;
+
+    // 닫히는 동안에도 플레이어가 세로를 허용해야 회전 요청이 받아들여진다
+    // (Infuse 의 "가로 모드 고정" 설정이 켜져 있어도 동작하도록). viewDidDisappear 에서 0 으로 풀린다.
+    gForcedMask = UIInterfaceOrientationMaskPortrait;
+    IRSetNeedsOrientationUpdate(vc);
+    [IRAnyWindowRoot() setNeedsUpdateOfSupportedInterfaceOrientations];
+
+    UIWindowSceneGeometryPreferencesIOS *prefs =
+        [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:UIInterfaceOrientationMaskPortrait];
+    [scene requestGeometryUpdateWithPreferences:prefs errorHandler:^(NSError *error) {
+        NSLog(@"[InfuseRotate] return to portrait failed: %@", error);
+    }];
+}
+
 %hook FCVideoViewController
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations {
     return gForcedMask ?: %orig;
@@ -182,10 +223,20 @@ static void IRInstallButton(UIView *panelView) {
 - (BOOL)shouldAutorotate {
     return gForcedMask ? YES : %orig;
 }
+- (void)viewWillDisappear:(BOOL)animated {
+    %orig;
+    UIViewController *vc = (UIViewController *)self;
+    if (IRIsLeaving(vc)) IRReturnToPortrait(vc);
+}
 - (void)viewDidDisappear:(BOOL)animated {
     %orig;
+    UIViewController *vc = (UIViewController *)self;
+    if (vc.presentedViewController) return; // 플레이어 위에 다른 화면이 뜬 경우는 제외
     // 플레이어를 나가면 앱 기본 회전 동작으로 복귀
-    if (!((UIViewController *)self).presentedViewController) gForcedMask = 0;
+    gForcedMask = 0;
+    UIViewController *root = IRAnyWindowRoot();
+    [root setNeedsUpdateOfSupportedInterfaceOrientations];
+    [root.presentedViewController setNeedsUpdateOfSupportedInterfaceOrientations];
 }
 %end
 
