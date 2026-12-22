@@ -9,5 +9,7 @@ TWEAK_NAME = InfuseRotate
 InfuseRotate_FILES = Tweak.x
 InfuseRotate_CFLAGS = -fobjc-arc
 InfuseRotate_FRAMEWORKS = UIKit
+# %hook 을 ObjC 런타임으로 생성 → CydiaSubstrate/ElleKit 없이 단독 동작
+InfuseRotate_LOGOS_DEFAULT_GENERATOR = internal
 
 include $(THEOS_MAKE_PATH)/tweak.mk

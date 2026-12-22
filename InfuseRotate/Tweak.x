@@ -6,7 +6,6 @@
 
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
-#import <substrate.h>
 
 // 0 = 강제하지 않음(앱 기본 동작), 그 외 = 강제할 방향 마스크
 static UIInterfaceOrientationMask gForcedMask = 0;
@@ -260,8 +259,14 @@ static UIInterfaceOrientationMask hook_supportedForWindow(id self, SEL _cmd, UIA
                                                   usingBlock:^(NSNotification *note) {
         id delegate = UIApplication.sharedApplication.delegate;
         SEL sel = @selector(application:supportedInterfaceOrientationsForWindow:);
-        if (delegate && class_getInstanceMethod([delegate class], sel)) {
-            MSHookMessageEx([delegate class], sel, (IMP)hook_supportedForWindow, (IMP *)&orig_supportedForWindow);
+        Class cls = delegate ? [delegate class] : Nil;
+        Method m = cls ? class_getInstanceMethod(cls, sel) : NULL;
+        if (m) {
+            // CydiaSubstrate 없이 ObjC 런타임만으로 교체 (사이드로딩 환경 호환)
+            orig_supportedForWindow = (void *)method_getImplementation(m);
+            if (!class_addMethod(cls, sel, (IMP)hook_supportedForWindow, method_getTypeEncoding(m))) {
+                method_setImplementation(m, (IMP)hook_supportedForWindow);
+            }
         }
     }];
 }
