@@ -3,6 +3,7 @@
 //    iOS 기기의 "세로 화면 방향 잠금"이 켜져 있어도 requestGeometryUpdate 로 강제 회전한다.
 // 2) 재생바(OBSlider)를 탭하면 그 위치로 바로 이동한다.
 // 3) 파일(폴더) 탐색 중 영상을 탭하면 상세(개요) 화면 없이 바로 재생한다.
+// 4) 아이폰에서 플레이어 밖(목록 화면)은 세로로 유지한다.
 
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -34,6 +35,10 @@ static const char *kVideoVCClassName = "_TtC6infuse21FCVideoViewController";
 - (id)mediaItemsRepositoryForRepoID:(id)repoID;
 - (id)folderItem;
 - (id)remoteFolder;
+@end
+
+@interface FCItemsViewController_iOS : FCItemsViewController
+- (NSUInteger)interfaceType;
 @end
 
 #pragma mark - Helpers
@@ -189,6 +194,40 @@ static UIViewController *IRAnyWindowRoot(void) {
     return nil;
 }
 
+static BOOL IRVCContainsPlayer(UIViewController *vc, int depth) {
+    if (!vc || depth > 8) return NO;
+    Class player = objc_getClass(kVideoVCClassName);
+    if (player && [vc isKindOfClass:player]) return YES;
+    for (UIViewController *c in vc.childViewControllers) {
+        if (IRVCContainsPlayer(c, depth + 1)) return YES;
+    }
+    return IRVCContainsPlayer(vc.presentedViewController, depth + 1);
+}
+
+// 플레이어가 화면(어느 창이든)에 있는지
+static BOOL IRPlayerOnScreen(void) {
+    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+        if (![s isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *w in ((UIWindowScene *)s).windows) {
+            if (IRVCContainsPlayer(w.rootViewController, 0)) return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL IRIsPhone(void) {
+    return UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone;
+}
+
+// 앱 일반 화면(목록 등)이 따를 방향. 0 이면 앱 원래 동작.
+// 아이폰에서는 플레이어 밖 화면을 세로로 고정한다.
+// (안 그러면 가로로 영상을 닫은 뒤 목록 화면이 다시 가로로 돌아가 버린다)
+static UIInterfaceOrientationMask IRContainerMask(void) {
+    BOOL playerOnScreen = IRPlayerOnScreen();
+    if (playerOnScreen) return gForcedMask;           // 플레이어가 컨테이너 안에 있는 경우
+    return IRIsPhone() ? UIInterfaceOrientationMaskPortrait : 0;
+}
+
 // 플레이어가 닫히는 중인지 (위에 다른 화면이 덮이는 경우는 아님)
 static BOOL IRIsLeaving(UIViewController *vc) {
     for (UIViewController *c = vc; c; c = c.parentViewController) {
@@ -232,24 +271,31 @@ static void IRReturnToPortrait(UIViewController *vc) {
     %orig;
     UIViewController *vc = (UIViewController *)self;
     if (vc.presentedViewController) return; // 플레이어 위에 다른 화면이 뜬 경우는 제외
-    // 플레이어를 나가면 앱 기본 회전 동작으로 복귀
+    // 플레이어를 나가면 버튼으로 정한 방향을 풀고, 목록 화면은 세로로 유지
     gForcedMask = 0;
     UIViewController *root = IRAnyWindowRoot();
     [root setNeedsUpdateOfSupportedInterfaceOrientations];
     [root.presentedViewController setNeedsUpdateOfSupportedInterfaceOrientations];
+
+    UIWindowScene *scene = vc.view.window.windowScene ?: root.view.window.windowScene;
+    if (IRIsPhone() && scene && UIInterfaceOrientationIsLandscape(scene.interfaceOrientation)) {
+        UIWindowSceneGeometryPreferencesIOS *prefs =
+            [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:UIInterfaceOrientationMaskPortrait];
+        [scene requestGeometryUpdateWithPreferences:prefs errorHandler:nil];
+    }
 }
 %end
 
-// 플레이어가 컨테이너 안에 있을 때 컨테이너가 방향을 결정하므로, 강제 중일 때만 덮어쓴다.
+// 회전은 최상위 컨테이너(내비게이션/탭)가 결정하는 경우가 많아서 같이 맞춘다.
 %hook UINavigationController
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations {
-    return gForcedMask ?: %orig;
+    return IRContainerMask() ?: %orig;
 }
 %end
 
 %hook UITabBarController
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations {
-    return gForcedMask ?: %orig;
+    return IRContainerMask() ?: %orig;
 }
 %end
 
@@ -286,24 +332,23 @@ static BOOL IRIsInsidePlayerPanel(UIView *view) {
 
 #pragma mark - 파일 탐색: 상세 화면 없이 바로 재생
 
-%hook FCItemsViewController
+// FCItemsViewController_iOS -selectedMediaItem:withRepoID: 는 interfaceType == 1 일 때만
+// 상세(개요) 화면을 띄우고, 그 외에는 playbackAssistant 로 바로 재생한다 (바이너리 분석 결과).
+// 폴더 탐색 중 영상을 고른 그 호출 동안에만 interfaceType 1 을 0 으로 보이게 해서
+// 앱 자체의 "바로 재생" 경로를 타게 한다. (다운로드 중 확인, 폴더 목록 이어보기 등은 그대로 유지)
+static BOOL gSkipPreplayback = NO;
+
+%hook FCItemsViewController_iOS
+- (NSUInteger)interfaceType {
+    NSUInteger t = %orig;
+    return (gSkipPreplayback && t == 1) ? 0 : t;
+}
 - (void)selectedMediaItem:(id)item withRepoID:(id)repoID {
-    // 폴더(파일 탭) 탐색 중일 때만 적용. 홈/보관함의 영화·시리즈는 기존처럼 상세 화면.
-    BOOL browsingFolder = [self folderItem] != nil || [self remoteFolder] != nil;
-    FCPlaybackAssistant *assistant = [self playbackAssistant];
-    if (!browsingFolder || !item || !assistant) {
-        %orig;
-        return;
-    }
-    id repo = repoID ? [self mediaItemsRepositoryForRepoID:repoID] : nil;
-    if (repo && [assistant respondsToSelector:@selector(playItem:fromRepository:select:)]) {
-        // 같은 폴더 목록을 넘겨서 다음 파일 자동 재생도 유지
-        [assistant playItem:item fromRepository:repo select:0];
-    } else if ([assistant respondsToSelector:@selector(playItem:)]) {
-        [assistant playItem:item];
-    } else {
-        %orig;
-    }
+    // 파일 탭(공유 폴더 탐색) 중일 때만 적용. 홈/보관함의 영화·시리즈는 기존처럼 상세 화면.
+    BOOL browsingFolder = [self remoteFolder] != nil || [self folderItem] != nil;
+    gSkipPreplayback = browsingFolder;
+    %orig;
+    gSkipPreplayback = NO;
 }
 %end
 
