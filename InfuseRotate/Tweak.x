@@ -173,7 +173,7 @@ static void IRInstallButton(UIView *panelView) {
 - (void)viewDidDisappear:(BOOL)animated {
     %orig;
     // 플레이어를 나가면 앱 기본 회전 동작으로 복귀
-    if (!self.presentedViewController) gForcedMask = 0;
+    if (!((UIViewController *)self).presentedViewController) gForcedMask = 0;
 }
 %end
 
