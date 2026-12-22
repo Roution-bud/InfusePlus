@@ -1,6 +1,8 @@
 // InfuseRotate
-// 재생 화면 상단에 가로/세로 전환 버튼을 추가한다.
-// iOS 기기의 "세로 화면 방향 잠금"이 켜져 있어도 requestGeometryUpdate 로 강제 회전한다.
+// 1) 재생 화면 상단에 가로/세로 전환 버튼을 추가한다.
+//    iOS 기기의 "세로 화면 방향 잠금"이 켜져 있어도 requestGeometryUpdate 로 강제 회전한다.
+// 2) 재생바(OBSlider)를 탭하면 그 위치로 바로 이동한다.
+// 3) 파일(폴더) 탐색 중 영상을 탭하면 상세(개요) 화면 없이 바로 재생한다.
 
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -10,6 +12,9 @@
 static UIInterfaceOrientationMask gForcedMask = 0;
 static const NSInteger kRotateButtonTag = 0x524F5441; // 'ROTA'
 
+// 플레이어 VC 는 Swift 클래스라 런타임 이름이 맹글링되어 있다.
+static const char *kVideoVCClassName = "_TtC6infuse21FCVideoViewController";
+
 @interface FCVideoViewController : UIViewController
 @end
 
@@ -17,10 +22,26 @@ static const NSInteger kRotateButtonTag = 0x524F5441; // 'ROTA'
 - (UIView *)topPanel;
 @end
 
+@interface OBSlider : UISlider
+@property (nonatomic) BOOL allowTrackFromAnyPoint;
+@end
+
+@interface FCPlaybackAssistant : NSObject
+- (void)playItem:(id)item;
+- (void)playItem:(id)item fromRepository:(id)repository select:(NSInteger)select;
+@end
+
+@interface FCItemsViewController : UIViewController
+- (FCPlaybackAssistant *)playbackAssistant;
+- (id)mediaItemsRepositoryForRepoID:(id)repoID;
+- (id)folderItem;
+- (id)remoteFolder;
+@end
+
 #pragma mark - Helpers
 
 static UIViewController *IRFindVideoController(UIResponder *responder) {
-    Class cls = objc_getClass("FCVideoViewController");
+    Class cls = objc_getClass(kVideoVCClassName);
     while (responder) {
         if (cls && [responder isKindOfClass:cls]) return (UIViewController *)responder;
         responder = responder.nextResponder;
@@ -169,6 +190,60 @@ static void IRInstallButton(UIView *panelView) {
 }
 %end
 
+#pragma mark - 재생바 탭으로 구간 이동
+
+static BOOL IRIsInsidePlayerPanel(UIView *view) {
+    Class panel = objc_getClass("FCVideoControlPanelBaseView");
+    for (UIView *v = view.superview; v; v = v.superview) {
+        if (panel && [v isKindOfClass:panel]) return YES;
+    }
+    return NO;
+}
+
+%hook OBSlider
+- (BOOL)beginTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
+    if (IRIsInsidePlayerPanel(self) && self.maximumValue > self.minimumValue) {
+        // 썸이 아닌 곳을 눌러도 트래킹이 시작되도록
+        if ([self respondsToSelector:@selector(setAllowTrackFromAnyPoint:)]) self.allowTrackFromAnyPoint = YES;
+
+        CGRect track = [self trackRectForBounds:self.bounds];
+        CGFloat x = [touch locationInView:self].x;
+        CGFloat ratio = track.size.width > 0 ? (x - CGRectGetMinX(track)) / track.size.width : 0;
+        ratio = MAX(0, MIN(1, ratio));
+        float value = self.minimumValue + (float)ratio * (self.maximumValue - self.minimumValue);
+
+        // 터치한 위치로 값을 먼저 옮긴 뒤 원래 트래킹을 시작한다.
+        // 손을 떼면(endTracking) 앱이 원래대로 이 값으로 seek 한다.
+        [self setValue:value animated:NO];
+        [self sendActionsForControlEvents:UIControlEventValueChanged];
+    }
+    return %orig;
+}
+%end
+
+#pragma mark - 파일 탐색: 상세 화면 없이 바로 재생
+
+%hook FCItemsViewController
+- (void)selectedMediaItem:(id)item withRepoID:(id)repoID {
+    // 폴더(파일 탭) 탐색 중일 때만 적용. 홈/보관함의 영화·시리즈는 기존처럼 상세 화면.
+    BOOL browsingFolder = [self folderItem] != nil || [self remoteFolder] != nil;
+    FCPlaybackAssistant *assistant = [self playbackAssistant];
+    if (!browsingFolder || !item || !assistant) {
+        %orig;
+        return;
+    }
+    id repo = repoID ? [self mediaItemsRepositoryForRepoID:repoID] : nil;
+    if (repo && [assistant respondsToSelector:@selector(playItem:fromRepository:select:)]) {
+        // 같은 폴더 목록을 넘겨서 다음 파일 자동 재생도 유지
+        [assistant playItem:item fromRepository:repo select:0];
+    } else if ([assistant respondsToSelector:@selector(playItem:)]) {
+        [assistant playItem:item];
+    } else {
+        %orig;
+    }
+}
+%end
+
 // AppDelegate 의 application:supportedInterfaceOrientationsForWindow: 가 제한하는 경우 대비
 static UIInterfaceOrientationMask (*orig_supportedForWindow)(id, SEL, UIApplication *, UIWindow *);
 static UIInterfaceOrientationMask hook_supportedForWindow(id self, SEL _cmd, UIApplication *app, UIWindow *window) {
@@ -177,7 +252,8 @@ static UIInterfaceOrientationMask hook_supportedForWindow(id self, SEL _cmd, UIA
 }
 
 %ctor {
-    %init;
+    Class videoVC = objc_getClass(kVideoVCClassName) ?: objc_getClass("FCVideoViewController");
+    %init(FCVideoViewController = videoVC);
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
                                                       object:nil
                                                        queue:NSOperationQueue.mainQueue
