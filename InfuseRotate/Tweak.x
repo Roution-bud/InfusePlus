@@ -579,7 +579,9 @@ static NSDictionary *IRMergeHeaders(NSDictionary *headers, NSDictionary *entry) 
 - (long long)sendWithOffset:(long long)offset cachedLocation:(id)cached dropHost:(BOOL)dropHost timeout:(double)timeout {
     long long r = %orig;
     id cfg = [self config];
-    NSString *url = [cfg respondsToSelector:@selector(url)] ? [cfg url] : nil;
+    // 설정 클래스에 따라 url 이 NSString 또는 NSURL 일 수 있다
+    id rawURL = [cfg respondsToSelector:@selector(url)] ? [(FCURLHTTPInputStreamConfig *)cfg url] : nil;
+    NSString *url = [rawURL isKindOfClass:NSURL.class] ? [(NSURL *)rawURL absoluteString] : rawURL;
     NSInteger code = [self respondsToSelector:@selector(statusCode)] ? [self statusCode] : -1;
     IRLog(@"[http] %@ 결과=%lld 상태코드=%ld", IRShortURL(url), r, (long)code);
     return r;
