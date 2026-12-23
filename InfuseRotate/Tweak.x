@@ -4,6 +4,7 @@
 // 2) 재생바(OBSlider)를 탭하면 그 위치로 바로 이동한다.
 // 3) 파일(폴더) 탐색 중 영상을 탭하면 상세(개요) 화면 없이 바로 재생한다.
 // 4) 아이폰에서 플레이어 밖(목록 화면)은 세로로 유지한다.
+// 5) Safari 유저스크립트가 넘긴 Referer/User-Agent 를 해당 영상 요청에 붙인다 (403 대응).
 
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -349,6 +350,143 @@ static BOOL gSkipPreplayback = NO;
     gSkipPreplayback = browsingFolder;
     %orig;
     gSkipPreplayback = NO;
+}
+%end
+
+#pragma mark - Safari 유저스크립트 연동: Referer / User-Agent 전달 (403 대응)
+
+// 유저스크립트는 infuse://x-callback-url/play|save?url=...&ir_referer=...&ir_ua=... 로 호출한다.
+// 1) 앱이 URL 을 받을 때(UIOpenURLContext.URL) ir_referer / ir_ua 를 읽어 영상 도메인별로 기억한다.
+// 2) Infuse 의 HTTP 스트림 설정(FCURLHTTPInputStreamConfig)이 헤더를 만들 때,
+//    기억한 도메인이거나(같은 상위 도메인) 최근 연동 세션의 미디어 조각(.ts/.m4s 등)이면
+//    Referer / User-Agent 를 끼워 넣는다. 그 외 서버(포스터·메타데이터 등)에는 붙이지 않는다.
+// 앱을 다시 켜도 나중에 저장한 링크를 재생·다운로드할 수 있도록 NSUserDefaults 에 보관한다.
+
+@interface FCURLHTTPInputStreamConfig : NSObject
+- (NSString *)url;
+@end
+
+static NSString *const kIRRefererStoreKey = @"InfuseRotate.RefererMap";
+static NSString *const kIRLastSessionKey = @"InfuseRotate.LastSession";
+static NSMutableDictionary *gIRRefererMap = nil;   // baseDomain -> @{r, ua, t}
+static NSDictionary *gIRLastSession = nil;         // @{r, ua, t}
+static const void *kIRMatchedKey = &kIRMatchedKey;
+
+static NSObject *IRRefererLock(void) {
+    static NSObject *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSObject new]; });
+    return lock;
+}
+
+// 대략적인 "상위 도메인": a.b.example.com -> example.com, x.example.co.kr -> example.co.kr
+static NSString *IRBaseDomain(NSString *host) {
+    if (host.length == 0) return nil;
+    NSArray<NSString *> *p = [host.lowercaseString componentsSeparatedByString:@"."];
+    if (p.count <= 2) return host.lowercaseString;
+    NSUInteger take = 2;
+    NSString *sld = p[p.count - 2];
+    static NSSet *shortSLD;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ shortSLD = [NSSet setWithArray:@[@"co", @"com", @"net", @"org", @"ac", @"go", @"or", @"ne", @"gov", @"edu"]]; });
+    if (p.lastObject.length == 2 && [shortSLD containsObject:sld] && p.count >= 3) take = 3;
+    return [[p subarrayWithRange:NSMakeRange(p.count - take, take)] componentsJoinedByString:@"."];
+}
+
+static void IRLoadRefererStore(void) {
+    if (gIRRefererMap) return;
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    NSDictionary *saved = [ud dictionaryForKey:kIRRefererStoreKey];
+    gIRRefererMap = saved ? [saved mutableCopy] : [NSMutableDictionary dictionary];
+    gIRLastSession = [ud dictionaryForKey:kIRLastSessionKey];
+}
+
+static void IRRememberReferer(NSURL *openURL) {
+    if (!openURL || ![openURL.scheme.lowercaseString hasPrefix:@"infuse"]) return;
+    NSURLComponents *c = [NSURLComponents componentsWithURL:openURL resolvingAgainstBaseURL:NO];
+    NSString *media = nil, *referer = nil, *ua = nil;
+    for (NSURLQueryItem *q in c.queryItems) {
+        if ([q.name isEqualToString:@"url"]) media = q.value;
+        else if ([q.name isEqualToString:@"ir_referer"]) referer = q.value;
+        else if ([q.name isEqualToString:@"ir_ua"]) ua = q.value;
+    }
+    if (media.length == 0 || referer.length == 0) return;
+    NSString *base = IRBaseDomain([NSURL URLWithString:media].host);
+    if (!base) return;
+    NSDictionary *entry = @{ @"r": referer, @"ua": ua ?: @"", @"t": @([NSDate date].timeIntervalSince1970) };
+    @synchronized (IRRefererLock()) {
+        IRLoadRefererStore();
+        gIRRefererMap[base] = entry;
+        // 오래된 항목 정리 (최근 100개 유지)
+        if (gIRRefererMap.count > 100) {
+            NSArray *keys = [gIRRefererMap keysSortedByValueUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+                return [a[@"t"] compare:b[@"t"]];
+            }];
+            for (NSUInteger i = 0; i < keys.count - 100; i++) [gIRRefererMap removeObjectForKey:keys[i]];
+        }
+        gIRLastSession = entry;
+        NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+        [ud setObject:gIRRefererMap forKey:kIRRefererStoreKey];
+        [ud setObject:entry forKey:kIRLastSessionKey];
+    }
+}
+
+// 이 주소에 붙일 Referer 정보 (없으면 nil)
+static NSDictionary *IRRefererEntryForURL(NSString *urlString) {
+    if (urlString.length == 0) return nil;
+    NSURL *u = [NSURL URLWithString:urlString];
+    if (!u.host) return nil;
+    @synchronized (IRRefererLock()) {
+        IRLoadRefererStore();
+        NSDictionary *e = gIRRefererMap[IRBaseDomain(u.host)];
+        if (e) return e;
+        // 최근 6시간 안에 연동한 세션이면, 다른 CDN 에서 오는 HLS/미디어 조각에도 적용
+        NSDictionary *s = gIRLastSession;
+        if (s && [NSDate date].timeIntervalSince1970 - [s[@"t"] doubleValue] < 6 * 3600) {
+            static NSSet *mediaExt;
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{ mediaExt = [NSSet setWithArray:@[@"ts", @"m4s", @"m3u8", @"mp4", @"m4v", @"m4a", @"aac", @"key", @"vtt", @"webm", @"mov", @"mkv"]]; });
+            if ([mediaExt containsObject:u.pathExtension.lowercaseString]) return s;
+        }
+    }
+    return nil;
+}
+
+static NSDictionary *IRMergeHeaders(NSDictionary *headers, NSDictionary *entry) {
+    if (!entry) return headers;
+    NSMutableDictionary *h = headers ? [headers mutableCopy] : [NSMutableDictionary dictionary];
+    void (^put)(NSString *, NSString *) = ^(NSString *key, NSString *value) {
+        if (value.length == 0) return;
+        for (id k in h.allKeys) {
+            if ([k isKindOfClass:NSString.class] && [k caseInsensitiveCompare:key] == NSOrderedSame) [h removeObjectForKey:k];
+        }
+        h[key] = value;
+    };
+    put(@"Referer", entry[@"r"]);
+    put(@"User-Agent", entry[@"ua"]);
+    return h;
+}
+
+%hook UIOpenURLContext
+- (NSURL *)URL {
+    NSURL *u = %orig;
+    IRRememberReferer(u);
+    return u;
+}
+%end
+
+%hook FCURLHTTPInputStreamConfig
+- (id)initWithURL:(NSString *)url contextProvider:(id)provider headers:(NSDictionary *)headers {
+    NSDictionary *entry = IRRefererEntryForURL(url);
+    id me = %orig(url, provider, IRMergeHeaders(headers, entry));
+    // 이후 리다이렉트로 주소가 바뀌어도 같은 헤더를 유지
+    if (me && entry) objc_setAssociatedObject(me, kIRMatchedKey, entry, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return me;
+}
+- (NSDictionary *)headers {
+    NSDictionary *h = %orig;
+    NSDictionary *entry = objc_getAssociatedObject(self, kIRMatchedKey) ?: IRRefererEntryForURL([self url]);
+    return IRMergeHeaders(h, entry);
 }
 %end
 

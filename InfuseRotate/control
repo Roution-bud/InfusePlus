@@ -1,6 +1,6 @@
 Package: com.local.infuserotate
 Name: InfuseRotate
-Version: 1.1.5
+Version: 1.1.6
 Architecture: iphoneos-arm
 Description: Adds a portrait/landscape toggle button to the Infuse player overlay.
 Maintainer: local
