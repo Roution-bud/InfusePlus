@@ -4,7 +4,8 @@
 // 2) 재생바(OBSlider)를 탭하면 그 위치로 바로 이동한다.
 // 3) 파일(폴더) 탐색 중 영상을 탭하면 상세(개요) 화면 없이 바로 재생한다.
 // 4) 아이폰에서 플레이어 밖(목록 화면)은 세로로 유지한다.
-// 5) Safari 유저스크립트가 넘긴 Referer/User-Agent 를 해당 영상 요청에 붙인다 (403 대응).
+// 5) Safari 유저스크립트가 넘긴 Referer/User-Agent/쿠키를 해당 영상 요청에 붙인다 (403 대응).
+//    진단 로그: 파일 앱 › 나의 iPhone › Infuse › InfuseRotate-log.txt
 
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -366,11 +367,63 @@ static BOOL gSkipPreplayback = NO;
 - (NSString *)url;
 @end
 
+@interface FCCurlHTTPRequest : NSObject
+- (id)config;
+- (NSInteger)statusCode;
+- (NSInteger)currentStatusCode;
+@end
+
+// ---- 진단 로그: 파일 앱 › 나의 iPhone › Infuse › InfuseRotate-log.txt ----
+// 개인 정보 보호를 위해 주소의 ? 뒤(토큰 등)는 기록하지 않는다.
+static NSString *IRLogPath(void) {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    return [docs stringByAppendingPathComponent:@"InfuseRotate-log.txt"];
+}
+
+static NSString *IRShortURL(NSString *url) {
+    if (![url isKindOfClass:NSString.class]) return @"(nil)";
+    NSRange q = [url rangeOfString:@"?"];
+    NSString *s = q.location == NSNotFound ? url : [[url substringToIndex:q.location] stringByAppendingString:@"?…"];
+    return s.length > 160 ? [[s substringToIndex:160] stringByAppendingString:@"…"] : s;
+}
+
+static void IRLog(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
+static void IRLog(NSString *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    static dispatch_queue_t q;
+    static NSDateFormatter *df;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        q = dispatch_queue_create("InfuseRotate.log", DISPATCH_QUEUE_SERIAL);
+        df = [NSDateFormatter new];
+        df.dateFormat = @"MM-dd HH:mm:ss";
+    });
+    NSDate *now = [NSDate date];
+    dispatch_async(q, ^{
+        NSString *path = IRLogPath();
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSDictionary *attr = [fm attributesOfItemAtPath:path error:nil];
+        if ([attr fileSize] > 300 * 1024) [fm removeItemAtPath:path error:nil];   // 너무 커지면 새로 시작
+        if (![fm fileExistsAtPath:path]) [fm createFileAtPath:path contents:nil attributes:nil];
+        NSString *line = [NSString stringWithFormat:@"%@ %@\n", [df stringFromDate:now], msg];
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+        [fh seekToEndOfFile];
+        [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+        [fh closeFile];
+    });
+}
+
 static NSString *const kIRRefererStoreKey = @"InfuseRotate.RefererMap";
 static NSString *const kIRLastSessionKey = @"InfuseRotate.LastSession";
 static NSMutableDictionary *gIRRefererMap = nil;   // baseDomain -> @{r, ua, t}
 static NSDictionary *gIRLastSession = nil;         // @{r, ua, t}
 static const void *kIRMatchedKey = &kIRMatchedKey;
+static const void *kIRLoggedKey = &kIRLoggedKey;
+// 쿠키는 민감 정보라 디스크에 저장하지 않고 앱이 켜져 있는 동안만 메모리에 둔다. baseDomain -> cookie
+static NSMutableDictionary *gIRCookieMap = nil;
 
 static NSObject *IRRefererLock(void) {
     static NSObject *lock;
@@ -404,15 +457,32 @@ static void IRLoadRefererStore(void) {
 static void IRRememberReferer(NSURL *openURL) {
     if (!openURL || ![openURL.scheme.lowercaseString hasPrefix:@"infuse"]) return;
     NSURLComponents *c = [NSURLComponents componentsWithURL:openURL resolvingAgainstBaseURL:NO];
-    NSString *media = nil, *referer = nil, *ua = nil;
+    NSString *media = nil, *referer = nil, *ua = nil, *cookie = nil;
     for (NSURLQueryItem *q in c.queryItems) {
         if ([q.name isEqualToString:@"url"]) media = q.value;
         else if ([q.name isEqualToString:@"ir_referer"]) referer = q.value;
         else if ([q.name isEqualToString:@"ir_ua"]) ua = q.value;
+        else if ([q.name isEqualToString:@"ir_cookie"]) cookie = q.value;
     }
-    if (media.length == 0 || referer.length == 0) return;
+    // 같은 URL 을 여러 번 읽으므로 한 번만 처리
+    static NSString *lastHandled;
+    @synchronized (IRRefererLock()) {
+        if ([lastHandled isEqualToString:openURL.absoluteString]) return;
+        lastHandled = openURL.absoluteString;
+    }
+    IRLog(@"[open] %@ media=%@ referer=%@ ua=%@ cookie=%lu자",
+          openURL.host ?: @"", IRShortURL(media), IRShortURL(referer), ua.length ? @"있음" : @"없음", (unsigned long)cookie.length);
+    if (media.length == 0 || referer.length == 0) { IRLog(@"[open] ir_referer 없음 → 유저스크립트 0.3 이상인지 확인"); return; }
     NSString *base = IRBaseDomain([NSURL URLWithString:media].host);
     if (!base) return;
+    // 쿠키는 페이지와 영상이 같은 상위 도메인일 때만 의미가 있다
+    NSString *pageBase = IRBaseDomain([NSURL URLWithString:referer].host);
+    @synchronized (IRRefererLock()) {
+        if (!gIRCookieMap) gIRCookieMap = [NSMutableDictionary dictionary];
+        if (cookie.length && [pageBase isEqualToString:base]) gIRCookieMap[base] = cookie;
+    }
+    IRLog(@"[open] 기억함: 영상 도메인=%@ 페이지 도메인=%@ 쿠키적용=%@", base, pageBase ?: @"?",
+          (cookie.length && [pageBase isEqualToString:base]) ? @"예" : @"아니오");
     NSDictionary *entry = @{ @"r": referer, @"ua": ua ?: @"", @"t": @([NSDate date].timeIntervalSince1970) };
     @synchronized (IRRefererLock()) {
         IRLoadRefererStore();
@@ -438,15 +508,22 @@ static NSDictionary *IRRefererEntryForURL(NSString *urlString) {
     if (!u.host) return nil;
     @synchronized (IRRefererLock()) {
         IRLoadRefererStore();
-        NSDictionary *e = gIRRefererMap[IRBaseDomain(u.host)];
-        if (e) return e;
+        NSString *base = IRBaseDomain(u.host);
+        NSDictionary *e = gIRRefererMap[base];
+        if (e) {
+            NSString *ck = gIRCookieMap[base];
+            if (ck.length) { NSMutableDictionary *m = [e mutableCopy]; m[@"c"] = ck; e = m; }
+            NSMutableDictionary *m = [e mutableCopy]; m[@"why"] = @"도메인"; return m;
+        }
         // 최근 6시간 안에 연동한 세션이면, 다른 CDN 에서 오는 HLS/미디어 조각에도 적용
         NSDictionary *s = gIRLastSession;
         if (s && [NSDate date].timeIntervalSince1970 - [s[@"t"] doubleValue] < 6 * 3600) {
             static NSSet *mediaExt;
             static dispatch_once_t once;
             dispatch_once(&once, ^{ mediaExt = [NSSet setWithArray:@[@"ts", @"m4s", @"m3u8", @"mp4", @"m4v", @"m4a", @"aac", @"key", @"vtt", @"webm", @"mov", @"mkv"]]; });
-            if ([mediaExt containsObject:u.pathExtension.lowercaseString]) return s;
+            if ([mediaExt containsObject:u.pathExtension.lowercaseString]) {
+                NSMutableDictionary *m = [s mutableCopy]; m[@"why"] = @"세션"; return m;
+            }
         }
     }
     return nil;
@@ -464,6 +541,7 @@ static NSDictionary *IRMergeHeaders(NSDictionary *headers, NSDictionary *entry) 
     };
     put(@"Referer", entry[@"r"]);
     put(@"User-Agent", entry[@"ua"]);
+    put(@"Cookie", entry[@"c"]);
     return h;
 }
 
@@ -486,7 +564,33 @@ static NSDictionary *IRMergeHeaders(NSDictionary *headers, NSDictionary *entry) 
 - (NSDictionary *)headers {
     NSDictionary *h = %orig;
     NSDictionary *entry = objc_getAssociatedObject(self, kIRMatchedKey) ?: IRRefererEntryForURL([self url]);
-    return IRMergeHeaders(h, entry);
+    NSDictionary *merged = IRMergeHeaders(h, entry);
+    if (!objc_getAssociatedObject(self, kIRLoggedKey)) {
+        objc_setAssociatedObject(self, kIRLoggedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        IRLog(@"[headers] %@ 적용=%@ 헤더=%@", IRShortURL([self url]),
+              entry ? entry[@"why"] ?: @"예" : @"없음",
+              [[merged.allKeys valueForKey:@"description"] componentsJoinedByString:@","]);
+    }
+    return merged;
+}
+%end
+
+%hook FCCurlHTTPRequest
+- (long long)sendWithOffset:(long long)offset cachedLocation:(id)cached dropHost:(BOOL)dropHost timeout:(double)timeout {
+    long long r = %orig;
+    id cfg = [self config];
+    NSString *url = [cfg respondsToSelector:@selector(url)] ? [cfg url] : nil;
+    NSInteger code = [self respondsToSelector:@selector(statusCode)] ? [self statusCode] : -1;
+    IRLog(@"[http] %@ 결과=%lld 상태코드=%ld", IRShortURL(url), r, (long)code);
+    return r;
+}
+%end
+
+// 장면(scene) 경로가 아닌 앱 델리게이트 경로로 URL 이 들어오는 경우 대비
+%hook FCAppDelegate
+- (BOOL)application:(UIApplication *)app openURL:(NSURL *)url options:(NSDictionary *)options {
+    IRRememberReferer(url);
+    return %orig;
 }
 %end
 
