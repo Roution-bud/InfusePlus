@@ -5,14 +5,21 @@
 // 3) 파일(폴더) 탐색 중 영상을 탭하면 상세(개요) 화면 없이 바로 재생한다.
 // 4) 아이폰에서 플레이어 밖(목록 화면)은 세로로 유지한다.
 // 5) Safari 유저스크립트가 넘긴 Referer/User-Agent/쿠키를 해당 영상 요청에 붙인다 (403 대응).
-//    진단 로그: 파일 앱 › 나의 iPhone › Infuse › InfuseRotate-log.txt
+//    진단 로그: 파일 앱 › 나의 iPhone › Infuse › InfuseRotate-log.txt (연동 관련 요청만 기록)
+// 6) 조작 화면이 숨겨진 상태에서 스와이프로 탐색하면 조작 화면 대신 시간 + 얇은 진행 선만 표시한다.
+// 7) 재생 화면 상단에 다운로드 버튼을 추가한다 (Infuse 자체 다운로드 기능 호출).
 
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 
 // 0 = 강제하지 않음(앱 기본 동작), 그 외 = 강제할 방향 마스크
 static UIInterfaceOrientationMask gForcedMask = 0;
 static const NSInteger kRotateButtonTag = 0x524F5441; // 'ROTA'
+static const NSInteger kDownloadButtonTag = 0x444F574E; // 'DOWN'
+static const NSInteger kSeekOverlayTag = 0x5345454B;    // 'SEEK'
+
+static void IRLog(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
 
 // 플레이어 VC 는 Swift 클래스라 런타임 이름이 맹글링되어 있다.
 static const char *kVideoVCClassName = "_TtC6infuse21FCVideoViewController";
@@ -20,7 +27,23 @@ static const char *kVideoVCClassName = "_TtC6infuse21FCVideoViewController";
 @interface FCVideoViewController : UIViewController
 @end
 
-@interface FCVideoControlPanelView : UIView
+@interface FCVideoControlPanelBaseView : UIView
+- (BOOL)controlsAreHidden;
+- (id)commonModel;
+- (double)playbackDuration;
+@end
+
+@interface FCVideoControlPanelView : FCVideoControlPanelBaseView
+@end
+
+@interface IRCommonModel : NSObject
+- (double)currentTime;
+@end
+
+@interface FCFileDownloadActionsPerformer : NSObject
++ (instancetype)shared;
+- (void)setItem:(id)item;
+- (void)performDownloadAction:(NSInteger)action forItem:(id)item;
 @end
 
 @interface OBSlider : UISlider
@@ -133,6 +156,78 @@ static void IRRotate(UIButton *button) {
 }
 @end
 
+#pragma mark - 다운로드 버튼
+
+// 재생 중인 항목을 Infuse 가 쓰는 VFSItem 으로 꺼낸다 (감싼 객체면 흔한 접근자로 한 단계 풀어본다)
+static id IRExtractVFSItem(id obj) {
+    Class vfs = objc_getClass("VFSItem");
+    if (!obj || !vfs) return nil;
+    if ([obj isKindOfClass:vfs]) return obj;
+    for (NSString *name in @[@"vfsItem", @"item", @"mediaItem", @"playingItem", @"file", @"videoItem"]) {
+        SEL sel = NSSelectorFromString(name);
+        if (![obj respondsToSelector:sel]) continue;
+        id r = ((id (*)(id, SEL))objc_msgSend)(obj, sel);
+        if ([r isKindOfClass:vfs]) return r;
+    }
+    return nil;
+}
+
+static id IRGetIvar(id obj, const char *name);
+
+static void IRSetDownloadIcon(UIButton *button, NSString *name) {
+    UIImageSymbolConfiguration *cfg =
+        [UIImageSymbolConfiguration configurationWithPointSize:18 weight:UIImageSymbolWeightSemibold];
+    UIImage *img = [[UIImage systemImageNamed:name withConfiguration:cfg]
+                    imageWithTintColor:UIColor.whiteColor renderingMode:UIImageRenderingModeAlwaysOriginal];
+    [button setImage:img forState:UIControlStateNormal];
+}
+
+static void IRDownloadCurrent(UIButton *button) {
+    UIViewController *vc = IRFindVideoController(button);
+    id mc = vc ? IRGetIvar(vc, "modelContainer") : nil;
+    id raw = nil, item = nil;
+    if ([mc respondsToSelector:NSSelectorFromString(@"playingOrLastPlayedItem")]) {
+        raw = ((id (*)(id, SEL))objc_msgSend)(mc, NSSelectorFromString(@"playingOrLastPlayedItem"));
+        item = IRExtractVFSItem(raw);
+    }
+    if (!item && [mc respondsToSelector:NSSelectorFromString(@"currentItem")]) {
+        raw = ((id (*)(id, SEL))objc_msgSend)(mc, NSSelectorFromString(@"currentItem"));
+        item = IRExtractVFSItem(raw);
+    }
+    Class perfCls = objc_getClass("FCFileDownloadActionsPerformer");
+    IRLog(@"[download] 컨테이너=%@ 항목=%@ VFSItem=%@", mc ? NSStringFromClass([mc class]) : @"없음",
+          raw ? NSStringFromClass([raw class]) : @"없음", item ? @"찾음" : @"못 찾음");
+    if (!item || !perfCls) {
+        IRSetDownloadIcon(button, @"exclamationmark.circle");
+    } else {
+        FCFileDownloadActionsPerformer *perf = ((id (*)(id, SEL))objc_msgSend)(perfCls, @selector(shared));
+        [perf setItem:item];
+        // 0 = 기본 다운로드 (분석상 0~2 는 addItemToDownloads 경로, 5 삭제, 7 재시도, 9 일시정지, 11 재개)
+        [perf performDownloadAction:0 forItem:item];
+        IRSetDownloadIcon(button, @"checkmark.circle");
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        IRSetDownloadIcon(button, @"arrow.down.circle");
+    });
+}
+
+@interface IRDownloadTarget : NSObject
++ (instancetype)shared;
+- (void)tapped:(UIButton *)sender;
+@end
+
+@implementation IRDownloadTarget
++ (instancetype)shared {
+    static IRDownloadTarget *t;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ t = [IRDownloadTarget new]; });
+    return t;
+}
+- (void)tapped:(UIButton *)sender {
+    IRDownloadCurrent(sender);
+}
+@end
+
 #pragma mark - Player overlay: 버튼 추가
 
 static id IRGetIvar(id obj, const char *name) {
@@ -148,6 +243,15 @@ static void IRInstallButton(UIView *panelView) {
     if (![stack isKindOfClass:UIStackView.class]) return;
     if ([stack viewWithTag:kRotateButtonTag]) return;
 
+    // 다운로드 버튼 (회전 버튼 왼쪽)
+    UIButton *dl = [UIButton buttonWithType:UIButtonTypeSystem];
+    dl.tag = kDownloadButtonTag;
+    dl.accessibilityLabel = @"다운로드";
+    dl.translatesAutoresizingMaskIntoConstraints = NO;
+    dl.tintColor = UIColor.whiteColor;
+    [dl addTarget:IRDownloadTarget.shared action:@selector(tapped:) forControlEvents:UIControlEventTouchUpInside];
+    IRSetDownloadIcon(dl, @"arrow.down.circle");
+
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
     button.tag = kRotateButtonTag;
     button.accessibilityLabel = @"가로/세로 전환";
@@ -159,20 +263,118 @@ static void IRInstallButton(UIView *panelView) {
     UIView *ref = stack.arrangedSubviews.firstObject;
     // 기존 버튼들은 흰색 이미지를 그대로 쓰므로, 앱 강조색(오렌지)을 물려받지 않게 흰색으로 고정
     button.tintColor = UIColor.whiteColor;
-    if ([ref isKindOfClass:UIButton.class]) button.alpha = ref.alpha;
+    if ([ref isKindOfClass:UIButton.class]) { button.alpha = ref.alpha; dl.alpha = ref.alpha; }
+    [stack addArrangedSubview:dl];
     [stack addArrangedSubview:button];
-    if (ref) {
-        [NSLayoutConstraint activateConstraints:@[
-            [button.widthAnchor constraintEqualToAnchor:ref.widthAnchor],
-            [button.heightAnchor constraintEqualToAnchor:ref.heightAnchor],
-        ]];
-    } else {
-        [NSLayoutConstraint activateConstraints:@[
-            [button.widthAnchor constraintEqualToConstant:44],
-            [button.heightAnchor constraintEqualToConstant:44],
-        ]];
+    for (UIButton *b in @[dl, button]) {
+        if (ref) {
+            [NSLayoutConstraint activateConstraints:@[
+                [b.widthAnchor constraintEqualToAnchor:ref.widthAnchor],
+                [b.heightAnchor constraintEqualToAnchor:ref.heightAnchor],
+            ]];
+        } else {
+            [NSLayoutConstraint activateConstraints:@[
+                [b.widthAnchor constraintEqualToConstant:44],
+                [b.heightAnchor constraintEqualToConstant:44],
+            ]];
+        }
     }
     IRUpdateButtonImage(button);
+}
+
+
+#pragma mark - 스와이프 탐색: 조작 화면 대신 시간 + 얇은 선만 표시
+
+// 분석 결과: 스와이프 탐색 중 -handlePanGestureSeeking:translation: 이
+//   commonModel.currentTime 갱신 → -updateSeeking(탐색 안내) → -showPreciseFFRWWithOffset:
+// 순으로 부르고, showPreciseFFRW 가 조작 화면(setControlsHidden:NO)과 가운데 이동량 표시를 띄운다.
+// 끝나면 -finishSeeking, -hidePreciseFFRW.
+// 조작 화면이 숨겨진 상태에서 시작한 탐색이면 이 표시들을 막고 직접 그린 최소 표시만 보여 준다.
+static BOOL gIRSeekActive = NO;
+static BOOL gIRMinimalSeek = NO;
+
+static NSString *IRFormatTime(double t) {
+    if (!isfinite(t) || t < 0) return @"--:--";
+    long s = (long)t;
+    long h = s / 3600, m = (s % 3600) / 60, ss = s % 60;
+    return h ? [NSString stringWithFormat:@"%ld:%02ld:%02ld", h, m, ss] : [NSString stringWithFormat:@"%ld:%02ld", m, ss];
+}
+
+static UILabel *IRMakeLabel(CGFloat size, UIFontWeight weight) {
+    UILabel *l = [UILabel new];
+    l.font = [UIFont monospacedDigitSystemFontOfSize:size weight:weight];
+    l.textColor = UIColor.whiteColor;
+    l.textAlignment = NSTextAlignmentCenter;
+    l.layer.shadowColor = UIColor.blackColor.CGColor;
+    l.layer.shadowOpacity = 0.7;
+    l.layer.shadowRadius = 3;
+    l.layer.shadowOffset = CGSizeMake(0, 1);
+    return l;
+}
+
+static UIView *IRSeekHost(UIView *panel) {
+    UIViewController *vc = IRFindVideoController(panel);
+    return vc.view ?: panel.superview;
+}
+
+static void IRShowSeekOverlay(FCVideoControlPanelBaseView *panel, double offset) {
+    UIView *host = IRSeekHost(panel);
+    if (!host) return;
+    UIView *ov = [host viewWithTag:kSeekOverlayTag];
+    if (!ov) {
+        ov = [[UIView alloc] initWithFrame:host.bounds];
+        ov.tag = kSeekOverlayTag;
+        ov.userInteractionEnabled = NO;
+        ov.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        UILabel *timeLabel = IRMakeLabel(22, UIFontWeightSemibold); timeLabel.tag = 1;
+        UILabel *delta = IRMakeLabel(15, UIFontWeightMedium); delta.tag = 2;
+        UIView *track = [UIView new]; track.tag = 3;
+        track.backgroundColor = [UIColor colorWithWhite:1 alpha:0.35];
+        track.layer.cornerRadius = 1.5;
+        UIView *fill = [UIView new]; fill.tag = 4;
+        fill.backgroundColor = UIColor.whiteColor;
+        fill.layer.cornerRadius = 1.5;
+        [ov addSubview:timeLabel]; [ov addSubview:delta]; [ov addSubview:track]; [ov addSubview:fill];
+        [host addSubview:ov];
+    }
+    [host bringSubviewToFront:ov];
+    [ov.layer removeAllAnimations];
+    ov.alpha = 1;
+    ov.frame = host.bounds;
+
+    double dur = [panel playbackDuration];
+    id model = [panel commonModel];
+    double cur = [model respondsToSelector:@selector(currentTime)] ? [(IRCommonModel *)model currentTime] : 0;
+
+    UILabel *timeLabel = (UILabel *)[ov viewWithTag:1];
+    UILabel *delta = (UILabel *)[ov viewWithTag:2];
+    timeLabel.text = dur > 0 ? [NSString stringWithFormat:@"%@ / %@", IRFormatTime(cur), IRFormatTime(dur)] : IRFormatTime(cur);
+    delta.text = [NSString stringWithFormat:@"%@%@", offset < 0 ? @"−" : @"+", IRFormatTime(fabs(offset))];
+
+    CGRect b = ov.bounds;
+    UIEdgeInsets safe = host.safeAreaInsets;
+    [timeLabel sizeToFit]; [delta sizeToFit];
+    timeLabel.center = CGPointMake(CGRectGetMidX(b), b.size.height * 0.38);
+    delta.center = CGPointMake(CGRectGetMidX(b), CGRectGetMaxY(timeLabel.frame) + delta.bounds.size.height / 2 + 4);
+
+    CGFloat left = MAX(16, safe.left + 8), right = MAX(16, safe.right + 8);
+    CGFloat width = b.size.width - left - right;
+    CGFloat y = b.size.height - MAX(10, safe.bottom + 6) - 3;
+    UIView *track = [ov viewWithTag:3], *fill = [ov viewWithTag:4];
+    track.frame = CGRectMake(left, y, width, 3);
+    double f = dur > 0 ? MIN(1, MAX(0, cur / dur)) : 0;
+    fill.frame = CGRectMake(left, y, width * f, 3);
+}
+
+static void IREndMinimalSeek(UIView *panel) {
+    gIRSeekActive = NO;
+    if (!gIRMinimalSeek) return;
+    gIRMinimalSeek = NO;
+    UIView *ov = [IRSeekHost(panel) viewWithTag:kSeekOverlayTag];
+    if (!ov) return;
+    [UIView animateWithDuration:0.3 animations:^{ ov.alpha = 0; } completion:^(BOOL done) {
+        if (done && ov.alpha == 0) [ov removeFromSuperview];
+    }];
 }
 
 %hook FCVideoControlPanelView
@@ -181,6 +383,36 @@ static void IRInstallButton(UIView *panelView) {
     IRInstallButton(self);
     UIButton *button = (UIButton *)[self viewWithTag:kRotateButtonTag];
     if ([button isKindOfClass:UIButton.class]) IRUpdateButtonImage(button); // 기기 회전 시 아이콘 갱신
+}
+- (void)handlePanGestureSeeking:(id)gesture translation:(CGPoint)translation {
+    if (!gIRSeekActive) {
+        gIRSeekActive = YES;
+        gIRMinimalSeek = [self controlsAreHidden];
+    }
+    %orig;
+}
+- (void)showPreciseFFRWWithOffset:(double)offset {
+    if (gIRSeekActive && gIRMinimalSeek) { IRShowSeekOverlay(self, offset); return; }
+    %orig;
+}
+- (void)hidePreciseFFRW {
+    %orig;
+    IREndMinimalSeek(self);
+}
+- (void)finishSeeking {
+    %orig;
+    IREndMinimalSeek(self);
+}
+- (void)showScrubbingHint:(BOOL)show animated:(BOOL)animated {
+    if (gIRMinimalSeek && show) return;   // 탐색 속도 안내 문구 숨김
+    %orig;
+}
+%end
+
+%hook FCVideoControlPanelBaseView
+- (void)setControlsHidden:(BOOL)hidden animated:(BOOL)animated {
+    if (gIRMinimalSeek && !hidden) return; // 최소 표시 중에는 조작 화면을 띄우지 않음
+    %orig;
 }
 %end
 
@@ -565,7 +797,7 @@ static NSDictionary *IRMergeHeaders(NSDictionary *headers, NSDictionary *entry) 
     NSDictionary *h = %orig;
     NSDictionary *entry = objc_getAssociatedObject(self, kIRMatchedKey) ?: IRRefererEntryForURL([self url]);
     NSDictionary *merged = IRMergeHeaders(h, entry);
-    if (!objc_getAssociatedObject(self, kIRLoggedKey)) {
+    if (entry && !objc_getAssociatedObject(self, kIRLoggedKey)) {
         objc_setAssociatedObject(self, kIRLoggedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         IRLog(@"[headers] %@ 적용=%@ 헤더=%@", IRShortURL([self url]),
               entry ? entry[@"why"] ?: @"예" : @"없음",
@@ -579,6 +811,7 @@ static NSDictionary *IRMergeHeaders(NSDictionary *headers, NSDictionary *entry) 
 - (long long)sendWithOffset:(long long)offset cachedLocation:(id)cached dropHost:(BOOL)dropHost timeout:(double)timeout {
     long long r = %orig;
     id cfg = [self config];
+    if (!cfg || !objc_getAssociatedObject(cfg, kIRMatchedKey)) return r;   // 연동 요청만 기록
     // 설정 클래스에 따라 url 이 NSString 또는 NSURL 일 수 있다
     id rawURL = [cfg respondsToSelector:@selector(url)] ? [(FCURLHTTPInputStreamConfig *)cfg url] : nil;
     NSString *url = [rawURL isKindOfClass:NSURL.class] ? [(NSURL *)rawURL absoluteString] : rawURL;
